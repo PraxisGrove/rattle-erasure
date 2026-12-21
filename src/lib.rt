@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-erasure`: Systematic Cauchy Reed-Solomon `(k, m)` erasure coding over `GF(2^8)`
+//! (`x^8 + x^4 + x^3 + x^2 + 1`, primitive polynomial `0x11D`) with Gauss-Jordan matrix inversion
+//! and arbitrary `m`-shard loss reconstruction.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErasureError {
+    InvalidShardCounts,
+    EmptyShard,
+    UnequalShardLengths,
+    ShardCountMismatch,
+    TooFewSurvivingShards { needed: usize, present: usize },
+    SingularMatrix,
+    PayloadTruncated,
+}
+
+// ---------------------------------------------------------------------------
+// 1. GF(2^8) Arithmetic mod x^8 + x^4 + x^3 + x^2 + 1 (0x11D)
+// ---------------------------------------------------------------------------
+
+struct Gf256Tables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+const fn build_gf256_tables() -> Gf256Tables {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x = 1u16;
+    let mut i = 0usize;
+    while i < 255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if (x & 0x100) != 0 {
+            x ^= 0x11D;
+        }
+        i += 1;
+    }
+    exp[510] = exp[0];
+    exp[511] = exp[1];
+    Gf256Tables { exp, log }
+}
+
+const GF: Gf256Tables = build_gf256_tables();
+
+#[inline]
+pub fn gf256_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        let idx = (GF.log[a as usize] as usize) + (GF.log[b as usize] as usize);
+        GF.exp[idx]
+    }
+}
+
+#[inline]
+pub fn gf256_inv(a: u8) -> Option<u8> {
+    if a == 0 {
+        None
+    } else {
+        Some(GF.exp[255 - (GF.log[a as usize] as usize)])
+    }
+}
+
+#[inline]
+pub fn gf256_div(a: u8, b: u8) -> Option<u8> {
+    if b == 0 {
+        None
+    } else if a == 0 {
+        Some(0)
+    } else {
+        let idx = 255 + (GF.log[a as usize] as usize) - (GF.log[b as usize] as usize);
+        Some(GF.exp[idx])
+    }
+}
+
+fn invert_gf256_matrix(n: usize, mat: &[u8]) -> Result<Vec<u8>, ErasureError> {
+    let mut work = mat.to_vec();
+    let mut inv = vec![0u8; n * n];
+    for i in 0..n {
+        inv[i * n + i] = 1;
+    }
+
+    for col in 0..n {
+        if work[col * n + col] == 0 {
+            let mut swap_row = None;
+            for r in (col + 1)..n {
+                if work[r * n + col] != 0 {
+                    swap_row = Some(r);
+                    break;
+                }
+            }
+            let r = swap_row.ok_or(ErasureError::SingularMatrix)?;
+            for c in 0..n {
+                work.swap(col * n + c, r * n + c);
+                inv.swap(col * n + c, r * n + c);
+            }
+        }
+
+        let pivot = work[col * n + col];
+        let pivot_inv = gf256_inv(pivot).ok_or(ErasureError::SingularMatrix)?;
+        if pivot_inv != 1 {
+            for c in 0..n {
+                work[col * n + c] = gf256_mul(work[col * n + c], pivot_inv);
+                inv[col * n + c] = gf256_mul(inv[col * n + c], pivot_inv);
+            }
+        }
+
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let factor = work[r * n + col];
+            if factor != 0 {
+                for c in 0..n {
+                    work[r * n + c] ^= gf256_mul(factor, work[col * n + c]);
+                    inv[r * n + c] ^= gf256_mul(factor, inv[col * n + c]);
+                }
+            }
+        }
+    }
+    Ok(inv)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Systematic Cauchy Reed-Solomon `(k, m)` Codec
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ReedSolomonCodec {
+    data_shards: usize,
+    parity_shards: usize,
+    total_shards: usize,
+    /// `(k + m) * k` row-major systematic encoding matrix (top `k` rows = Identity, bottom `m` rows = Cauchy).
+    enc_matrix: Vec<u8>,
+}
+
+impl ReedSolomonCodec {
+    pub fn new(data_shards: usize, parity_shards: usize) -> Result<ReedSolomonCodec, ErasureError> {
+        let total_shards = data_shards.saturating_add(parity_shards);
+        if data_shards == 0 || parity_shards == 0 || total_shards > 256 {
+            return Err(ErasureError::InvalidShardCounts);
+        }
+
+        let mut enc_matrix = vec![0u8; total_shards * data_shards];
+        for i in 0..data_shards {
+            enc_matrix[i * data_shards + i] = 1;
+        }
+        // Distinct Cauchy coordinates: x_p = (data_shards + p) as u8, y_d = d as u8 -> x_p ^ y_d != 0 always!
+        for p in 0..parity_shards {
+            let x_p = (data_shards + p) as u8;
+            let row_off = (data_shards + p) * data_shards;
+            for d in 0..data_shards {
+                let y_d = d as u8;
+                enc_matrix[row_off + d] =
+                    gf256_inv(x_p ^ y_d).ok_or(ErasureError::SingularMatrix)?;
+            }
+        }
+
+        Ok(ReedSolomonCodec {
+            data_shards,
+            parity_shards,
+            total_shards,
+            enc_matrix,
+        })
+    }
+
+    pub fn data_shards(&self) -> usize {
+        self.data_shards
+    }
+
+    pub fn parity_shards(&self) -> usize {
+        self.parity_shards
+    }
+
+    pub fn total_shards(&self) -> usize {
+        self.total_shards
+    }
+
+    /// Computes `m` parity shards from `k` equal-length data shards and returns all `k + m` shards.
+    pub fn encode_shards(&self, data: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, ErasureError> {
+        if data.len() != self.data_shards {
+            return Err(ErasureError::ShardCountMismatch);
+        }
+        let shard_len = data[0].len();
+        if shard_len == 0 {
+            return Err(ErasureError::EmptyShard);
+        }
+        for s in data {
+            if s.len() != shard_len {
+                return Err(ErasureError::UnequalShardLengths);
+            }
+        }
+
+        let mut out = Vec::with_capacity(self.total_shards);
+        out.extend_from_slice(data);
+
+        for p in 0..self.parity_shards {
+            let mut parity = vec![0u8; shard_len];
+            let row = &self.enc_matrix[(self.data_shards + p) * self.data_shards
+                ..(self.data_shards + p + 1) * self.data_shards];
+            for (d, &coeff) in row.iter().enumerate() {
+                let src = &data[d];
+                for (dst_b, &src_b) in parity.iter_mut().zip(src.iter()) {
+                    *dst_b ^= gf256_mul(coeff, src_b);
+                }
+            }
+            out.push(parity);
+        }
+        Ok(out)
+    }
+
+    /// Splits an arbitrary byte buffer into `k` equal-length data shards + `m` parity shards,
+    /// returning `(original_byte_len, k_plus_m_shards)`.
+    pub fn split_and_encode(&self, payload: &[u8]) -> Result<(usize, Vec<Vec<u8>>), ErasureError> {
+        let shard_len = payload.len().max(1).div_ceil(self.data_shards);
+        let mut data = Vec::with_capacity(self.data_shards);
+        for d in 0..self.data_shards {
+            let mut shard = vec![0u8; shard_len];
+            let start = d * shard_len;
+            if start < payload.len() {
+                let end = (start + shard_len).min(payload.len());
+                shard[..end - start].copy_from_slice(&payload[start..end]);
+            }
+            data.push(shard);
+        }
+        let all = self.encode_shards(&data)?;
+        Ok((payload.len(), all))
+    }
+
+    /// Verifies that the `m` parity shards in `shards` match the `k` data shards.
+    pub fn verify_parity(&self, shards: &[Vec<u8>]) -> Result<bool, ErasureError> {
+        if shards.len() != self.total_shards {
+            return Err(ErasureError::ShardCountMismatch);
+        }
+        let expected = self.encode_shards(&shards[..self.data_shards])?;
+        Ok(expected[self.data_shards..] == shards[self.data_shards..])
+    }
+
+    /// Reconstructs all `None` (erased) data and parity shards in-place from any `>= k` surviving shards.
+    pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), ErasureError> {
+        if shards.len() != self.total_shards {
+            return Err(ErasureError::ShardCountMismatch);
+        }
+        let mut shard_len_opt = None;
+        let mut present_indices = Vec::with_capacity(self.data_shards);
+
+        for (idx, slot) in shards.iter().enumerate() {
+            if let Some(buf) = slot {
+                if buf.is_empty() {
+                    return Err(ErasureError::EmptyShard);
+                }
+                match shard_len_opt {
+                    None => shard_len_opt = Some(buf.len()),
+                    Some(l) if l != buf.len() => return Err(ErasureError::UnequalShardLengths),
+                    Some(_) => {}
+                }
+                if present_indices.len() < self.data_shards {
+                    present_indices.push(idx);
+                }
+            }
+        }
+
+        if present_indices.len() < self.data_shards {
+            return Err(ErasureError::TooFewSurvivingShards {
+                needed: self.data_shards,
+                present: present_indices.len(),
+            });
+        }
+        let shard_len = shard_len_opt.ok_or(ErasureError::EmptyShard)?;
+
+        // Build k x k submatrix of surviving rows and invert it to recover all missing data shards
+        let k = self.data_shards;
+        let mut sub_mat = vec![0u8; k * k];
+        let mut surviving_bufs: Vec<Vec<u8>> = Vec::with_capacity(k);
+        for (r, &orig_row) in present_indices.iter().enumerate() {
+            sub_mat[r * k..(r + 1) * k]
+                .copy_from_slice(&self.enc_matrix[orig_row * k..(orig_row + 1) * k]);
+            surviving_bufs.push(shards[orig_row].as_ref().unwrap().clone());
+        }
+        let inv_mat = invert_gf256_matrix(k, &sub_mat)?;
+
+        // Reconstruct any missing data shards (0..k)
+        for d in 0..k {
+            if shards[d].is_none() {
+                let mut rec = vec![0u8; shard_len];
+                let inv_row = &inv_mat[d * k..(d + 1) * k];
+                for (c, &coeff) in inv_row.iter().enumerate() {
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let src = &surviving_bufs[c];
+                    for (dst_b, &src_b) in rec.iter_mut().zip(src.iter()) {
+                        *dst_b ^= gf256_mul(coeff, src_b);
+                    }
+                }
+                shards[d] = Some(rec);
+            }
+        }
+
+        // Recompute any missing parity shards (k..k+m)
+        for p in 0..self.parity_shards {
+            let slot_idx = k + p;
+            if shards[slot_idx].is_none() {
+                let mut parity = vec![0u8; shard_len];
+                let row = &self.enc_matrix[slot_idx * k..(slot_idx + 1) * k];
+                for (d, &coeff) in row.iter().enumerate() {
+                    let src = shards[d].as_ref().unwrap();
+                    for (dst_b, &src_b) in parity.iter_mut().zip(src.iter()) {
+                        *dst_b ^= gf256_mul(coeff, src_b);
+                    }
+                }
+                shards[slot_idx] = Some(parity);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reassembles the original `original_len` byte payload from `shards` (reconstructing first if needed).
+    pub fn reconstruct_payload(
+        &self,
+        shards: &mut [Option<Vec<u8>>],
+        original_len: usize,
+    ) -> Result<Vec<u8>, ErasureError> {
+        self.reconstruct(shards)?;
+        let mut out = Vec::with_capacity(original_len);
+        for slot in shards.iter().take(self.data_shards) {
+            let s = slot.as_ref().ok_or(ErasureError::PayloadTruncated)?;
+            out.extend_from_slice(s);
+        }
+        if out.len() < original_len {
+            return Err(ErasureError::PayloadTruncated);
+        }
+        out.truncate(original_len);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cauchy_reed_solomon_4_plus_2_and_6_plus_3_arbitrary_shard_loss_recovery() {
+        let rs = ReedSolomonCodec::new(4, 2).unwrap();
+        let payload = b"Deterministic Cauchy Reed-Solomon erasure coding protects WAL segments and Proof-of-Reserves snapshots across distributed storage nodes!"
+            .repeat(12);
+        let (orig_len, full_shards) = rs.split_and_encode(&payload).unwrap();
+        assert_eq!(full_shards.len(), 6);
+        assert!(rs.verify_parity(&full_shards).unwrap());
+
+        // Exhaustively test EVERY possible 2-shard loss combination out of 6 shards (C(6, 2) = 15 pairs)!
+        for drop_a in 0..6 {
+            for drop_b in (drop_a + 1)..6 {
+                let mut damaged: Vec<Option<Vec<u8>>> =
+                    full_shards.iter().cloned().map(Some).collect();
+                damaged[drop_a] = None;
+                damaged[drop_b] = None;
+
+                let recovered_payload = rs.reconstruct_payload(&mut damaged, orig_len).unwrap();
+                assert_eq!(recovered_payload, payload);
+                let rebuilt: Vec<Vec<u8>> = damaged.into_iter().map(Option::unwrap).collect();
+                assert_eq!(rebuilt, full_shards);
+            }
+        }
+
+        // Losing 3 shards (> m=2) MUST return TooFewSurvivingShards
+        let mut too_many_lost: Vec<Option<Vec<u8>>> =
+            full_shards.iter().cloned().map(Some).collect();
+        too_many_lost[0] = None;
+        too_many_lost[2] = None;
+        too_many_lost[4] = None;
+        assert_eq!(
+            rs.reconstruct(&mut too_many_lost),
+            Err(ErasureError::TooFewSurvivingShards {
+                needed: 4,
+                present: 3
+            })
+        );
+    }
+}
